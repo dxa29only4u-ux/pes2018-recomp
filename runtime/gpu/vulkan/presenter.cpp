@@ -1019,10 +1019,12 @@ namespace
         if (!idle)
         {
             std::lock_guard lock(g.lock);
-            // Off the blank (PES17_FPS_LIMIT) the title finishes frames whenever
-            // it likes, and the display still takes one a blank: the newest is
-            // shown and the ones before it are let go.
-            while (!frame_rate::Console() && g.frameQueue.size() > 1)
+            // At a 30 FPS cap on a 60 Hz display, keep completed frames in
+            // order so FIFO can present each one on the intended two-blank
+            // cadence. At higher uncoupled rates, newest-wins avoids building
+            // input latency when the renderer outruns the display.
+            while (!frame_rate::Console() && frame_rate::Limit() != 30 &&
+                   g.frameQueue.size() > 1)
             {
                 g.taken = std::max(g.taken, g.frameQueue.front().serial);
                 g.frameQueue.pop_front();
