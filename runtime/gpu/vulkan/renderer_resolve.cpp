@@ -43,8 +43,8 @@ namespace vk::renderer::detail
     // Ending one at every resolve spent a frame slot on each -- six a frame --
     // so the three slots held half a frame between them, and the CPU waited for
     // the GPU to draw the world while the GPU waited for the CPU to record the
-    // next one. Only a slot whose arena share is half used goes early, so the
-    // rest of the frame has room.
+    // next one. A slot is submitted at three-quarters of its arena share, leaving
+    // a quarter for draws recorded before the next resolve boundary.
     bool SubmitIfFilling()
     {
         // Keep a quarter of the slot in reserve for draws recorded before the
