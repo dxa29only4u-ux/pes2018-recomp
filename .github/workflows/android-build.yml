@@ -50,7 +50,7 @@ jobs:
         env:
           XEX_SHARED_URL: ${{ inputs.xex_url }}
         run: |
-          python3 - <<'PY'
+          XEX_DOWNLOAD_URL="$(python3 - <<'PY'
           import os
           from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
 
@@ -58,12 +58,11 @@ jobs:
           parsed = urlparse(raw)
           if parsed.scheme != "https" or parsed.hostname not in {"dropbox.com", "www.dropbox.com"}:
               raise SystemExit("xex_url must be an HTTPS Dropbox shared link")
-          query = dict(parse_qsl(parsed.query, keep_blank_values=True))
-          query["dl"] = "1"
-          direct = urlunparse(parsed._replace(query=urlencode(query)))
-          with open(os.environ["GITHUB_ENV"], "a") as env:
-              env.write("XEX_DOWNLOAD_URL=" + direct + "\n")
+          query = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k != "dl"]
+          query.append(("dl", "1"))
+          print(urlunparse(parsed._replace(query=urlencode(query))))
           PY
+          )"
           mkdir -p "$RUNNER_TEMP/game"
           curl --fail --location --silent --show-error --retry 3 "$XEX_DOWNLOAD_URL" -o "$RUNNER_TEMP/game/default.xex"
           echo "18d1e93ee219bd590b2558b6004b05785a36e3bcb01219ef0bccb4bab3552c5d  $RUNNER_TEMP/game/default.xex" | sha256sum --check
@@ -89,7 +88,7 @@ jobs:
           PES17_BUILD_SHA: ${{ github.sha }}
           PES17_BUILD_STAMP: ${{ github.run_number }}
           PES17_VERSION_NAME: "0.3.2-ci.${{ github.run_number }}"
-          PES17_VERSION_CODE: ${{ github.run_number }}
+          PES17_VERSION_CODE: ${{ 1000 + github.run_number }}
         working-directory: android
         run: |
           chmod +x gradlew
