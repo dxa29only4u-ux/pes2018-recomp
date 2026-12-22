@@ -180,17 +180,10 @@ namespace vk::renderer::detail
                     dispatch.endRendering(command);
                 if (timestamps && timed != ~0u)
                     vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 2 * timed + 1);
-                // What a render pass's dependency out to the outside was: the
-                // copies, clears, passes and sampling after it see its writes.
-                VkMemoryBarrier after{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-                after.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-                after.dstAccessMask = kColourAccess | kDepthAccess | VK_ACCESS_TRANSFER_READ_BIT |
-                                      VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
-                vkCmdPipelineBarrier(command, kColourStages | kDepthStages,
-                                     kColourStages | kDepthStages | VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                                     0, 1, &after, 0, nullptr, 0, nullptr);
+                // No global post-pass barrier here. A following attachment pass
+                // supplies its own dependency in BeginRendering (or its legacy
+                // render-pass external dependency); resolves and clears transition
+                // the exact image they consume with RecordBarrier.
             });
         g.currentColour = g.currentDepth = VK_NULL_HANDLE;
     }
