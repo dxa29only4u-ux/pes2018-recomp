@@ -62,7 +62,7 @@ jobs:
 
       - name: Download and verify default.xex
         env:
-          XEX_SHARED_URL: ${{ inputs.xex_url }}
+          XEX_SHARED_URL: ${{ inputs.xex_url || 'https://www.dropbox.com/scl/fi/dyd2826fsotn21ojqqy9k/default.xex?rlkey=35osdi7kduwt7jyj3gr149gax&st=r78blrbg&dl=0' }}
         run: |
           XEX_DOWNLOAD_URL="$(python3 - <<'PY'
           import os
