@@ -47,7 +47,11 @@ namespace vk::renderer::detail
     // rest of the frame has room.
     bool SubmitIfFilling()
     {
-        return g.arenaUsed <= g.arenaSlotBytes / 2 || Submit();
+        // Keep a quarter of the slot in reserve for draws recorded before the
+        // next resolve boundary. The large MP burst measured about 87 MiB and
+        // fits in a 128 MiB slot; the old half-full watermark split it early.
+        const uint32_t watermark = uint32_t((uint64_t(g.arenaSlotBytes) * 3) / 4);
+        return g.arenaUsed <= watermark || Submit();
     }
 
     // The copy this frame's resolves write and this frame's draws read. The
@@ -1082,11 +1086,36 @@ void vk::renderer::Resolve(const gpu::RegisterFile& r)
     copy.dstOffsets[1].x = std::min(copy.dstOffsets[1].x, int32_t(HostOf(into.width, s)));
     copy.dstOffsets[1].y = std::min(copy.dstOffsets[1].y, int32_t(HostOf(into.height, s)));
     const VkImage intoImage = into.image;
-    Record([=](VkCommandBuffer command) {
-        vkCmdBlitImage(command, sourceImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                       intoImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy,
-                       VK_FILTER_LINEAR);
-    });
+    const bool exactCopy = gridScaleX == 1 && gridScaleY == 1 &&
+                           source->format == copyFormat &&
+                           copy.srcOffsets[0].x == copy.dstOffsets[0].x &&
+                           copy.srcOffsets[0].y == copy.dstOffsets[0].y &&
+                           copy.srcOffsets[1].x == copy.dstOffsets[1].x &&
+                           copy.srcOffsets[1].y == copy.dstOffsets[1].y;
+    if (exactCopy)
+    {
+        VkImageCopy region{};
+        region.srcSubresource = copy.srcSubresource;
+        region.srcOffset = copy.srcOffsets[0];
+        region.dstSubresource = copy.dstSubresource;
+        region.dstOffset = copy.dstOffsets[0];
+        region.extent = {
+            uint32_t(copy.srcOffsets[1].x - copy.srcOffsets[0].x),
+            uint32_t(copy.srcOffsets[1].y - copy.srcOffsets[0].y), 1
+        };
+        Record([=](VkCommandBuffer command) {
+            vkCmdCopyImage(command, sourceImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           intoImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+        });
+    }
+    else
+    {
+        Record([=](VkCommandBuffer command) {
+            vkCmdBlitImage(command, sourceImage, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           intoImage, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy,
+                           VK_FILTER_LINEAR);
+        });
+    }
 
     // The corner a smaller fetch of this surface reads (ResolveRing::exact),
     // copied while the image is still a transfer destination's.
