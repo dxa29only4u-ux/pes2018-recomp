@@ -1,6 +1,9 @@
 name: Android APK build
 
 on:
+  push:
+    branches:
+      - android-optimization
   workflow_dispatch:
     inputs:
       xex_url:
@@ -52,6 +55,11 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
 
+      - name: Fetch libadrenotools for custom Vulkan drivers
+        run: |
+          bash android/fetch_deps.sh
+          test -f third_party/libadrenotools/CMakeLists.txt
+
       - name: Download and verify default.xex
         env:
           XEX_SHARED_URL: ${{ inputs.xex_url }}
@@ -84,9 +92,24 @@ jobs:
           CMAKE_CXX: /usr/bin/clang++
         run: |
           ./build.sh
+          grep -q "Custom Vulkan drivers: libadrenotools" logs-cmake.txt || {
+            echo "libadrenotools was not enabled in the Android CMake build"
+            cat logs-cmake.txt
+            exit 1
+          }
+
           mkdir -p android/app/src/main/jniLibs/arm64-v8a
           cp build-android/libpes17.so android/app/src/main/jniLibs/arm64-v8a/
           cp "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" android/app/src/main/jniLibs/arm64-v8a/
+
+          # adrenotools dlopens these beside libpes17.so when loading an imported
+          # Turnip ZIP. Missing even one makes the custom driver fall back.
+          for hook in libmain_hook.so libhook_impl.so libfile_redirect_hook.so; do
+            source="$(find build-android -type f -name "$hook" -print -quit)"
+            test -n "$source" || { echo "Required adrenotools hook missing: $hook"; exit 1; }
+            cp "$source" "android/app/src/main/jniLibs/arm64-v8a/$hook"
+          done
+
           tools/verify_android_libs.sh build-android/libpes17.so
 
       - name: Build release APK

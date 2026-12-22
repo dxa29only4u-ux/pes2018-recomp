@@ -1,32 +1,31 @@
 #!/usr/bin/env bash
 # The one dependency the Android build has that is not fetched by CMake:
-# libadrenotools, which is what lets a driver the player imported be loaded
-# on a phone that has not been rooted.
+# libadrenotools, which lets an unrooted phone load a driver the player imported.
 #
-# It is not vendored here -- it is somebody else's code, under its own
-# licence, and it carries submodules. Without it the app still builds and
-# still runs; it simply uses the driver the phone shipped with, and says so
-# on the driver screen.
+# Pin a real upstream commit. Keeping this deterministic matters: without this
+# dependency the app still runs, but Turnip cannot see Android's linker namespace
+# (for example, libcutils.so) and the runtime silently falls back to system Vulkan.
 set -euo pipefail
 
 REPOSITORY_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TARGET="${REPOSITORY_ROOT}/third_party/libadrenotools"
 REMOTE="${ADRENOTOOLS_REMOTE:-https://github.com/bylaws/libadrenotools.git}"
-REVISION="${ADRENOTOOLS_REVISION:-c6f1d2df63e792e3be6cb3bc95ee6bb9a2503d21}"
+REVISION="${ADRENOTOOLS_REVISION:-8fae8ce254dfc1344527e05301e43f37dea2df80}"
 
-if [ -d "${TARGET}/.git" ]; then
-    echo "libadrenotools is already there; updating it."
-    git -C "${TARGET}" fetch --depth 1 origin "${REVISION}"
-    git -C "${TARGET}" checkout --force FETCH_HEAD
-else
-    echo "Cloning libadrenotools into ${TARGET}"
-    git clone --depth 1 --branch "${REVISION}" "${REMOTE}" "${TARGET}" 2>/dev/null ||
-        git clone --depth 1 "${REMOTE}" "${TARGET}"
+if [ ! -d "${TARGET}/.git" ]; then
+    mkdir -p "$(dirname "${TARGET}")"
+    git clone --no-checkout "${REMOTE}" "${TARGET}"
 fi
 
-# Its own dependency: the linker shim it loads the driver through.
+# Fetch and check out the pinned commit itself. Do not fall back to an
+# unpinned default branch if a revision is missing.
+git -C "${TARGET}" fetch --depth 1 origin "${REVISION}"
+git -C "${TARGET}" checkout --force --detach FETCH_HEAD
+git -C "${TARGET}" submodule sync --recursive
 git -C "${TARGET}" submodule update --init --recursive --depth 1
 
+test -f "${TARGET}/CMakeLists.txt"
+test -f "${TARGET}/lib/linkernsbypass/CMakeLists.txt"
+
 echo
-echo "Done. The next Gradle build will find it (cmake/android.cmake) and the"
-echo "app's driver screen will be able to load an imported driver."
+echo "libadrenotools ready at $(git -C "${TARGET}" rev-parse --short HEAD)"
