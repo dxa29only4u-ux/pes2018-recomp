@@ -12,12 +12,11 @@
 // fifth but cost about 6 fps, and 30 us after 20000 yields changed nothing.
 //
 // So the cap is chosen by what the frame can spare. PES17_YIELD_SLEEP_US (or
-// files/yield_tuning) fixes it, 0 being plain yields always. Unset, it is
-// kAutoSleepUs while the title runs under an FPS limit below the console's 60
-// (the frame has slack, and a spin there only waits out the limiter), or while
-// the phone reports itself hot (SetYieldHeat, from the thermal status), when
-// the clocks are being pulled down anyway and every spinning core makes it
-// worse; plain yields otherwise.
+// files/yield_tuning) fixes it, 0 being plain yields always. Unset, the
+// limited-FPS path uses plain yields: sleeping there can delay guest work and
+// make a nominally stable frame rate feel slower. Automatic backoff is retained
+// at the console rate only while the phone reports itself hot (SetYieldHeat),
+// when every spinning core adds pressure while the clocks are already pulled down.
 #include "../env.h"
 #include "../frame_rate.h"
 #include "../log.h"
@@ -67,12 +66,12 @@ namespace kernel
             const uint32_t limit = frame_rate::Limit();
             t.limited = limit != 0 && limit < frame_rate::kConsole;
             LOGI("yield: %s", t.fixed ? "sleep cap fixed"
-                                              : t.limited ? "sleeping in spins (FPS limit under 60)"
+                                              : t.limited ? "plain yields at limited FPS"
                                                           : "sleeping in spins only while the phone is hot");
             return t;
         }();
         const uint32_t maxSleepUs = tuning.fixed ? tuning.maxSleepUs
-                                  : (tuning.limited || YieldHeat().load(std::memory_order_relaxed)) ? kAutoSleepUs : 0;
+                                  : (!tuning.limited && YieldHeat().load(std::memory_order_relaxed)) ? kAutoSleepUs : 0;
         const uint32_t kFreeYields = tuning.freeYields;
 
         if (maxSleepUs == 0) { sched_yield(); return; }
