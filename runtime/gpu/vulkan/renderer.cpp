@@ -262,15 +262,7 @@ bool vk::renderer::Initialise()
             // held to.
             const bool both = env::Flag("PES17_DYNAMIC_SCALE");
             g.heatScale = both || env::Flag("PES17_HEAT_SCALE");
-            // At a 30 FPS cap, keep full resolution while the GPU has headroom,
-            // but let the existing pass-time controller lower scene resolution
-            // when render work threatens the frame budget. This is deliberately
-            // GPU-only: thermal scaling would also react to CPU/skin temperature.
-            bool automaticLoadScale = false;
-#ifdef PES17_ANDROID
-            automaticLoadScale = frame_rate::Limit() == 30;
-#endif
-            g.loadScale = both || env::Flag("PES17_LOAD_SCALE") || automaticLoadScale;
+            g.loadScale = both || env::Flag("PES17_LOAD_SCALE");
             g.dynamicScale = g.heatScale || g.loadScale;
             if (g.dynamicScale)
             {
