@@ -88,9 +88,10 @@ jobs:
           PES17_BUILD_SHA: ${{ github.sha }}
           PES17_BUILD_STAMP: ${{ github.run_number }}
           PES17_VERSION_NAME: "0.3.2-ci.${{ github.run_number }}"
-          PES17_VERSION_CODE: ${{ 1000 + github.run_number }}
+          PES17_VERSION_CODE: ${{ github.run_number }}
         working-directory: android
         run: |
+          export PES17_VERSION_CODE="$((1000 + PES17_VERSION_CODE))"
           chmod +x gradlew
           ./gradlew --no-daemon :app:assembleRelease -PprebuiltNative="$GITHUB_WORKSPACE/android/app/src/main/jniLibs"
           APK="app/build/outputs/apk/release/app-release.apk"
