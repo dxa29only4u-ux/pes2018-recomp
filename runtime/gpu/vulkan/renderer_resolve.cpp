@@ -1091,7 +1091,9 @@ void vk::renderer::Resolve(const gpu::RegisterFile& r)
                            copy.srcOffsets[0].x == copy.dstOffsets[0].x &&
                            copy.srcOffsets[0].y == copy.dstOffsets[0].y &&
                            copy.srcOffsets[1].x == copy.dstOffsets[1].x &&
-                           copy.srcOffsets[1].y == copy.dstOffsets[1].y;
+                           copy.srcOffsets[1].y == copy.dstOffsets[1].y &&
+                           copy.srcOffsets[1].x > copy.srcOffsets[0].x &&
+                           copy.srcOffsets[1].y > copy.srcOffsets[0].y;
     if (exactCopy)
     {
         VkImageCopy region{};
