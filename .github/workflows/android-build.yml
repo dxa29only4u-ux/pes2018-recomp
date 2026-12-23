@@ -136,3 +136,11 @@ jobs:
           path: android/app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload unstripped native symbols for profiling
+        uses: actions/upload-artifact@v4
+        with:
+          name: PES2018-Recomp-Profiler-Symbols
+          path: build-android/libpes17.so
+          if-no-files-found: error
+          retention-days: 7
