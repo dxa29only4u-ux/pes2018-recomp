@@ -8,6 +8,7 @@
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <cstdarg>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
@@ -43,6 +44,24 @@ namespace
     std::atomic<int> g_used{ 0 };
     std::atomic<bool> g_started{ false };
     thread_local int t_slot = -1;
+
+    // Profiling output must bypass log.h's 512-kind repeat table. A map line
+    // contains an address, but Shape() deliberately removes addresses, so
+    // hundreds of different mappings collapse into one kind and later sample
+    // lines can be dropped once the table is full.
+    void ProfileLog(const char* format, ...)
+    {
+        char line[768];
+        va_list args;
+        va_start(args, format);
+        std::vsnprintf(line, sizeof line, format, args);
+        va_end(args);
+#ifdef PES17_ANDROID
+        android::LogLine('i', line);
+#else
+        LOGI("%s", line);
+#endif
+    }
 
     // A word of the thread's own stack, read without the possibility of a fault: a system call
     // that fails with EFAULT where a load would take a signal inside a signal handler.
@@ -111,29 +130,45 @@ namespace
     // the sampler's thread at the moment some other thread is inside it.
     void Dump()
     {
+        const int used = std::min(g_used.load(), kSlots);
+        ProfileLog("profile: dump begin, %d registered thread(s)", used);
+
+        // Keep the mappings in the same log format consumed by profile_report.py.
+        // ProfileLog writes directly to Android's log sink, bypassing Repeat().
         if (std::FILE* maps = std::fopen("/proc/self/maps", "r"))
         {
             char line[512];
             while (std::fgets(line, sizeof line, maps))
-                if (std::strstr(line, " r-xp ") || std::strstr(line, " r--p ")) // code, and the headers a base is taken from
+                if ((std::strstr(line, " r-xp ") || std::strstr(line, " r--p ")) &&
+                    std::strchr(line, '/'))
                 {
                     size_t n = std::strlen(line);
                     while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
-                    if (std::strchr(line, '/')) LOGI("profile-map %s", line);
+                    ProfileLog("profile-map %s", line);
                 }
             std::fclose(maps);
         }
-        const int used = g_used.load();
+        else
+        {
+            ProfileLog("profile: could not read /proc/self/maps");
+        }
+
         for (int s = 0; s < used; s++)
         {
             Slot& slot = g_slots[s];
             const uint32_t n = slot.written.exchange(0);
             const uint32_t have = n < kRing ? n : kRing;
+            if (!slot.ring)
+            {
+                ProfileLog("profile: %s: ring not ready, total=%u", slot.name, n);
+                continue;
+            }
+
             std::unordered_map<uint64_t, uint32_t> leaf, inclusive;
             for (uint32_t i = 0; i < have; i++)
             {
                 const Sample& sample = slot.ring[i];
-                leaf[sample.pc[0]]++;
+                if (sample.pc[0]) leaf[sample.pc[0]]++;
                 for (int f = 0; f < kFrames; f++)
                 {
                     if (!sample.pc[f]) continue;
@@ -142,19 +177,22 @@ namespace
                     if (!again) inclusive[sample.pc[f]]++;
                 }
             }
-            LOGI("profile: %s: %u samples", slot.name, have);
+            ProfileLog("profile: %s: %u samples (total=%u)", slot.name, have, n);
             auto top = [&](const char* kind, std::unordered_map<uint64_t, uint32_t>& m) {
                 std::vector<std::pair<uint32_t, uint64_t>> rows;
                 rows.reserve(m.size());
-                for (auto& [pc, c] : m) rows.push_back({ c, pc });
+                for (auto& [pc, count] : m) rows.push_back({ count, pc });
                 std::sort(rows.begin(), rows.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
-                for (size_t i = 0; i < rows.size() && i < 600; i++)
-                    LOGI("profile-%s %s %u %llx", kind, slot.name, rows[i].first, (unsigned long long)rows[i].second);
+                // 160 entries per view is enough to identify hot functions and
+                // keeps a multi-thread dump comfortably below Android's log cap.
+                for (size_t i = 0; i < rows.size() && i < 160; i++)
+                    ProfileLog("profile-%s %s %u %llx", kind, slot.name, rows[i].first,
+                               (unsigned long long)rows[i].second);
             };
             top("leaf", leaf);
             top("incl", inclusive);
         }
-        LOGI("profile: dumped, counting again");
+        ProfileLog("profile: dumped, counting again");
     }
 
     void SamplerThread()
@@ -171,7 +209,12 @@ namespace
             {
 #ifdef PES17_ANDROID
                 const std::string trigger = android::GetPaths().external + "/profile_dump";
-                if (access(trigger.c_str(), F_OK) == 0) { unlink(trigger.c_str()); Dump(); }
+                if (access(trigger.c_str(), F_OK) == 0)
+                {
+                    unlink(trigger.c_str());
+                    ProfileLog("profile: dump trigger detected at %s", trigger.c_str());
+                    Dump();
+                }
 #endif
             }
         }
@@ -196,10 +239,10 @@ void profiler::Note(const char* name)
         sigemptyset(&action.sa_mask);
         sigaction(SIGPROF, &action, nullptr);
         std::thread(SamplerThread).detach();
-        LOGI("profile: sampling started (PES17_PROFILE)");
+        ProfileLog("profile: sampling started (PES17_PROFILE)");
     }
     s.tid.store(int(syscall(SYS_gettid)), std::memory_order_release);
-    LOGI("profile: sampling thread %d (%s)", s.tid.load(), s.name);
+    ProfileLog("profile: sampling thread %d (%s)", s.tid.load(), s.name);
 }
 #else
 void profiler::Note(const char*) {}
