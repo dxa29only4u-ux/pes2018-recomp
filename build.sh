@@ -18,6 +18,8 @@ ROOT=$(cd "$(dirname "$0")" && pwd); cd "$ROOT"
 GAME=${GAME:-"$ROOT/../GAME"}
 PROFILE=${PROFILE:-balanced}
 DIAGNOSTICS=${DIAGNOSTICS:-OFF}
+OPT_LEVEL=${OPT_LEVEL:-2}
+case "$OPT_LEVEL" in 2|3) ;; *) echo "OPT_LEVEL must be 2 or 3"; exit 1 ;; esac
 CMAKE_CC=${CMAKE_CC:-/usr/bin/clang}; CMAKE_CXX=${CMAKE_CXX:-/usr/bin/clang++}
 JOBS=${JOBS:-$(getconf _NPROCESSORS_ONLN)}   # every core; override with JOBS=n
 unset PYTHONPATH PYTHONHOME   # tools/*.py import title.py from their own directory
@@ -102,7 +104,7 @@ python3 tools/gen_kernel_stubs.py | head -1
 
 [ -n "${RECOMPILE_ONLY:-}" ] && [ "$RECOMPILE_ONLY" != 0 ] && { echo "done: ppc/ has $(ls ppc | wc -l) files"; exit 0; }
 
-echo "==> 8. build libpes17.so for arm64 Android"
+echo "==> 8. build libpes17.so for arm64 Android (compiler -O$OPT_LEVEL)"
 # CMake and ninja run Python; with pyenv the shim needs a version (as in tools/deploy.sh).
 command -v pyenv >/dev/null && export PYENV_VERSION=${PYENV_VERSION:-3.10.14}
 NDK=${ANDROID_NDK_HOME:-$(ls -d "$HOME"/Library/Android/sdk/ndk/28.* "${ANDROID_HOME:-/nonexistent}"/ndk/28.* 2>/dev/null | tail -1)}
@@ -111,7 +113,7 @@ LAUNCH=""
 cmake -S . -B build-android -G Ninja -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
       -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-26 -DANDROID_STL=c++_shared \
       -DPES17_DIAGNOSTICS=$DIAGNOSTICS -DPES17_USE_SDL=OFF -DCMAKE_BUILD_TYPE=Release \
-      -DCMAKE_CXX_FLAGS_RELEASE="-O2 -DNDEBUG" $LAUNCH >logs-cmake.txt 2>&1 \
+      -DCMAKE_CXX_FLAGS_RELEASE="-O${OPT_LEVEL} -DNDEBUG" $LAUNCH >logs-cmake.txt 2>&1 \
     || { tail -15 logs-cmake.txt; echo "cmake failed (logs-cmake.txt)"; exit 1; }
 ninja -C build-android -j"$JOBS" pes17
 ls -la build-android/libpes17.so
