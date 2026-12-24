@@ -44,44 +44,9 @@ namespace kernel
         YieldHeat().store(thermalStatus >= 2, std::memory_order_relaxed);
     }
 
-    inline void YieldBackoff(uint32_t caller = 0)
+    inline void YieldBackoff()
     {
         using Clock = std::chrono::steady_clock;
-
-        // Only these two guest return addresses belong to the worker job-queue
-        // poll in sub_8361E9F8. Keep this opt-in: sleeping the main-thread or
-        // timer yields changes input and clock cadence. The default is unchanged.
-        static const uint32_t workerMaxSleepUs = [] {
-            const uint32_t requested = uint32_t(env::Number("PES17_YIELD_WORKER_US", 0));
-            const uint32_t cap = std::min(requested, 100u);
-            if (cap)
-                LOGI("yield: worker queue backoff enabled, up to %u us after 32 rapid yields", cap);
-            return cap;
-        }();
-        if (workerMaxSleepUs &&
-            (caller == 0x8361EB1Cu || caller == 0x8361ECA0u))
-        {
-            thread_local uint32_t workerSpins = 0;
-            thread_local Clock::time_point workerLast{};
-            const auto now = Clock::now();
-            if (now - workerLast > std::chrono::microseconds(500)) workerSpins = 0;
-            else if (workerSpins < 0xFFFFFFF0u) ++workerSpins;
-
-            constexpr uint32_t kWorkerFreeYields = 32;
-            if (workerSpins < kWorkerFreeYields)
-            {
-                sched_yield();
-            }
-            else
-            {
-                const uint64_t ramp = 2ull * (workerSpins - kWorkerFreeYields + 1);
-                const uint32_t us = uint32_t(std::min<uint64_t>(workerMaxSleepUs, ramp));
-                timespec wait{ 0, long(us) * 1000L };
-                nanosleep(&wait, nullptr);
-            }
-            workerLast = Clock::now();
-            return;
-        }
         thread_local uint32_t spins = 0;
         thread_local Clock::time_point last{};
         // fixed: the cap was given; otherwise it follows the limit and the heat.

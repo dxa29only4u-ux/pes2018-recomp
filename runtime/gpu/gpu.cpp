@@ -27,6 +27,7 @@
 #include <chrono>
 #include <mutex>
 #include <thread>
+#include <sys/resource.h>
 
 namespace
 {
@@ -77,6 +78,10 @@ namespace
         // The consumer's time in the batches it executed; the rest of its life
         // it had nothing to read, which is the title not keeping it fed.
         std::atomic<uint64_t> consumerBusyNanoseconds{ 0 };
+        std::atomic<uint64_t> consumerCpuMicroseconds{ 0 };
+        std::atomic<uint64_t> consumerIdleNanoseconds{ 0 };
+        std::atomic<uint64_t> consumerBatches{ 0 }, consumerDwords{ 0 }, consumerIdlePolls{ 0 };
+        std::atomic<uint64_t> kickWaitNanoseconds{ 0 }, kickWaitCalls{ 0 }, kickWaitTimeouts{ 0 };
         std::chrono::steady_clock::time_point consumerStarted, consumerStopped;
         std::chrono::steady_clock::time_point start;
     };
@@ -124,12 +129,39 @@ namespace
         LOGI("gpu: ring consumer started");
         g.consumerStarted = std::chrono::steady_clock::now();
 
+        auto lastCpuSample = std::chrono::steady_clock::now();
+        auto sampleCpu = [&] {
+            const auto now = std::chrono::steady_clock::now();
+            if (now - lastCpuSample < std::chrono::seconds(1)) return;
+#if defined(RUSAGE_THREAD)
+            rusage usage{};
+            if (getrusage(RUSAGE_THREAD, &usage) == 0)
+            {
+                const uint64_t cpuUs =
+                    uint64_t(usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1'000'000 +
+                    uint64_t(usage.ru_utime.tv_usec + usage.ru_stime.tv_usec);
+                g.consumerCpuMicroseconds.store(cpuUs, std::memory_order_relaxed);
+            }
+#endif
+            lastCpuSample = now;
+        };
+        auto idleSleep = [&](auto duration) {
+            const auto began = std::chrono::steady_clock::now();
+            std::this_thread::sleep_for(duration);
+            const auto slept = std::chrono::steady_clock::now() - began;
+            g.consumerIdleNanoseconds.fetch_add(
+                uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(slept).count()),
+                std::memory_order_relaxed);
+            g.consumerIdlePolls.fetch_add(1, std::memory_order_relaxed);
+            sampleCpu();
+        };
+
         while (g.running.load(std::memory_order_relaxed))
         {
             DeliverOcclusionQueries();
             if (!g.ring.dwords)
             {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                idleSleep(std::chrono::milliseconds(1));
                 continue;
             }
 
@@ -137,8 +169,6 @@ namespace
             if (wptr != g.ring.readIndex)
             {
                 const uint32_t available = (wptr - g.ring.readIndex) & g.ring.mask;
-                std::chrono::steady_clock::time_point began;
-                if constexpr (diag::kOn) began = std::chrono::steady_clock::now();
                 pacing::Note(pacing::kBatchBegin, available);
                 g_batchAvailable.store(available, std::memory_order_relaxed);
                 g_batchReadIndex.store(g.ring.readIndex, std::memory_order_relaxed);
@@ -147,33 +177,36 @@ namespace
                 g_batchStartTimeNs.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
                     beganTime.time_since_epoch()).count(), std::memory_order_relaxed);
                 g_inBatch.store(true, std::memory_order_release);
+                const auto executeStarted = std::chrono::steady_clock::now();
                 {
                     stutters::Timed timed(stutters::kRingBatches);
                     report::Timed spent(report::kExecuting);
                     ExecuteRing(g.ring.base, g.ring.readIndex, g.ring.mask, available);
                 }
+                const auto executeTook = std::chrono::steady_clock::now() - executeStarted;
+                const uint64_t executeNs = uint64_t(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(executeTook).count());
+                g.consumerBusyNanoseconds.fetch_add(executeNs, std::memory_order_relaxed);
+                g.consumerBatches.fetch_add(1, std::memory_order_relaxed);
+                g.consumerDwords.fetch_add(available, std::memory_order_relaxed);
                 g_inBatch.store(false, std::memory_order_release);
                 pacing::Note(pacing::kBatchEnd);
                 if constexpr (diag::kOn)
                 {
-                    // A batch slow enough to notice is the consumer wedged, not busy.
-                    const auto took = std::chrono::steady_clock::now() - began;
-                    g.consumerBusyNanoseconds.fetch_add(
-                        uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(took).count()),
-                        std::memory_order_relaxed);
-                    if (took > std::chrono::milliseconds(200))
+                    if (executeTook > std::chrono::milliseconds(200))
                     {
                         static uint32_t shown = 0;
                         if (shown++ < 8)
                             LOGW("gpu: a ring batch of %u dwords took %lld ms", available,
-                                 (long long)std::chrono::duration_cast<std::chrono::milliseconds>(took).count());
+                                 (long long)std::chrono::duration_cast<std::chrono::milliseconds>(executeTook).count());
                     }
                 }
                 g.ring.readIndex = wptr;
                 if (g.rptrWriteBack) *GuestPtr<be32>(g.rptrWriteBack) = g.ring.readIndex;
+                sampleCpu();
                 continue;
             }
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            idleSleep(std::chrono::microseconds(100));
         }
         g.consumerStopped = std::chrono::steady_clock::now();
         LOGI("gpu: ring consumer stopped");
@@ -285,6 +318,21 @@ gpu::detail::BatchStatus gpu::detail::CurrentBatchStatus()
     return status;
 }
 
+gpu::detail::RingCounters gpu::detail::ReadRingCounters()
+{
+    RingCounters stats{};
+    stats.cpuMicroseconds = g.consumerCpuMicroseconds.load(std::memory_order_relaxed);
+    stats.busyNanoseconds = g.consumerBusyNanoseconds.load(std::memory_order_relaxed);
+    stats.idleNanoseconds = g.consumerIdleNanoseconds.load(std::memory_order_relaxed);
+    stats.batches = g.consumerBatches.load(std::memory_order_relaxed);
+    stats.dwords = g.consumerDwords.load(std::memory_order_relaxed);
+    stats.idlePolls = g.consumerIdlePolls.load(std::memory_order_relaxed);
+    stats.kickWaitNanoseconds = g.kickWaitNanoseconds.load(std::memory_order_relaxed);
+    stats.kickWaitCalls = g.kickWaitCalls.load(std::memory_order_relaxed);
+    stats.kickWaitTimeouts = g.kickWaitTimeouts.load(std::memory_order_relaxed);
+    return stats;
+}
+
 void gpu::Initialise()
 {
     if (g.running.exchange(true)) return;
@@ -371,13 +419,20 @@ void gpu::WaitAfterKick()
     if (g.frames.load(std::memory_order_relaxed) - g_lastWriteBack.load(std::memory_order_relaxed) > 300) return;
     if (!g.ring.mask) return;
     const uint32_t target = uint32_t(*GuestPtr<be32>(kCpRbWptr)) & g.ring.mask;
-    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+    const auto began = std::chrono::steady_clock::now();
+    const auto until = began + std::chrono::milliseconds(100);
+    g.kickWaitCalls.fetch_add(1, std::memory_order_relaxed);
+    bool consumed = false;
     while (std::chrono::steady_clock::now() < until)
     {
         const uint32_t read = reinterpret_cast<volatile uint32_t&>(g.ring.readIndex);
-        if (read == target) return;
+        if (read == target) { consumed = true; break; }
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
+    g.kickWaitNanoseconds.fetch_add(uint64_t(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - began).count()), std::memory_order_relaxed);
+    if (!consumed) g.kickWaitTimeouts.fetch_add(1, std::memory_order_relaxed);
 }
 
 uint64_t gpu::FrameCount() { return g.frames.load(std::memory_order_relaxed); }

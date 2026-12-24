@@ -101,6 +101,11 @@ namespace
     {
         uint64_t presents = 0;
         uint64_t fenceWaitNanoseconds = 0;
+        uint64_t fenceCalls = 0, fenceSleeps = 0, fenceSleptNanoseconds = 0, fenceYields = 0;
+        uint64_t fencePollCalls = 0, fencePollPending = 0, fencePollSleepNanoseconds = 0;
+        uint64_t ringCpuMicroseconds = 0, ringBusyNanoseconds = 0, ringIdleNanoseconds = 0;
+        uint64_t ringBatches = 0, ringDwords = 0, ringIdlePolls = 0;
+        uint64_t kickWaitNanoseconds = 0, kickWaitCalls = 0, kickWaitTimeouts = 0;
         uint64_t processCpuMicroseconds = 0;
         uint64_t renderCpuMicroseconds = 0;
         uint64_t pipelines = 0, shaders = 0;
@@ -280,7 +285,11 @@ namespace
             "tex_live_mb,tex_budget_mb,evict_n,evict_mb,evict_us,"
             "decode_ms,stage_ms,read_ms,new_n,restage_n,store_hit,store_miss,"
             "pipe_n,shader_n,au_missing,au_dropped,au_depth_min,au_depth_mean,"
-            "thermal,rss_mb,avail_mb,in_match,armed\n";
+            "thermal,rss_mb,avail_mb,in_match,armed,"
+            "fence_calls,fence_sleeps,fence_slept_ms,fence_yields,"
+            "fence_poll_calls,fence_poll_pending,fence_poll_sleep_ms,"
+            "kick_wait_calls,kick_wait_ms,kick_wait_timeouts,"
+            "ring_busy_ms,ring_idle_ms,ring_batches,ring_dwords,ring_idle_polls\n";
         WriteAll(kColumns, std::strlen(kColumns));
     }
 
@@ -316,8 +325,32 @@ namespace
         const uint64_t presents = Since(g_previous.presents, vk::PresentedFrames());
         // The title's own waits for a D3D fence, which is where a CPU-bound frame
         // that is really waiting for the GPU shows up.
+        const auto ring = gpu::detail::ReadRingCounters();
+        const auto& fence = gpu::detail::g_fenceWaits;
         const double gpuWaitMs = double(Since(g_previous.fenceWaitNanoseconds,
-            gpu::detail::g_fenceWaits.nanoseconds.load(std::memory_order_relaxed))) / 1e6;
+            fence.nanoseconds.load(std::memory_order_relaxed))) / 1e6;
+        const uint64_t fenceCalls = Since(g_previous.fenceCalls, fence.calls.load(std::memory_order_relaxed));
+        const uint64_t fenceSleeps = Since(g_previous.fenceSleeps, fence.sleeps.load(std::memory_order_relaxed));
+        const double fenceSleptMs = double(Since(g_previous.fenceSleptNanoseconds,
+            fence.sleptNs.load(std::memory_order_relaxed))) / 1e6;
+        const uint64_t fenceYields = Since(g_previous.fenceYields, fence.yields.load(std::memory_order_relaxed));
+        const uint64_t fencePollCalls = Since(g_previous.fencePollCalls,
+            fence.pollCalls.load(std::memory_order_relaxed));
+        const uint64_t fencePollPending = Since(g_previous.fencePollPending,
+            fence.pollPending.load(std::memory_order_relaxed));
+        const double fencePollSleepMs = double(Since(g_previous.fencePollSleepNanoseconds,
+            fence.pollSleepNanoseconds.load(std::memory_order_relaxed))) / 1e6;
+        const uint64_t kickWaitCalls = Since(g_previous.kickWaitCalls, ring.kickWaitCalls);
+        const double kickWaitMs = double(Since(g_previous.kickWaitNanoseconds,
+            ring.kickWaitNanoseconds)) / 1e6;
+        const uint64_t kickWaitTimeouts = Since(g_previous.kickWaitTimeouts, ring.kickWaitTimeouts);
+        const double ringBusyMs = double(Since(g_previous.ringBusyNanoseconds,
+            ring.busyNanoseconds)) / 1e6;
+        const double ringIdleMs = double(Since(g_previous.ringIdleNanoseconds,
+            ring.idleNanoseconds)) / 1e6;
+        const uint64_t ringBatches = Since(g_previous.ringBatches, ring.batches);
+        const uint64_t ringDwords = Since(g_previous.ringDwords, ring.dwords);
+        const uint64_t ringIdlePolls = Since(g_previous.ringIdlePolls, ring.idlePolls);
 
         // RUSAGE_SELF is every thread, so it is the sum the per-thread numbers
         // have to add up to; RUSAGE_THREAD is the render thread's own, which only
@@ -330,6 +363,8 @@ namespace
         const double cpuProcMs = double(Since(g_previous.processCpuMicroseconds, processCpuMicroseconds)) / 1000.0;
         const double cpuRenderMs = double(Since(g_previous.renderCpuMicroseconds,
             g_renderCpuMicroseconds.load(std::memory_order_relaxed))) / 1000.0;
+        const double cpuRingMs = double(Since(g_previous.ringCpuMicroseconds,
+            ring.cpuMicroseconds)) / 1000.0;
 
         // ---- textures --------------------------------------------------------
         // The cache's counters are cumulative and the row wants this second's.
@@ -364,11 +399,9 @@ namespace
         const uint64_t wallMs = WallMilliseconds();
         const int thermal = g_thermal.load(std::memory_order_relaxed);
 
-        // cpu_ring/cpu_present/cpu_audio/cpu_decode: the threads those columns
-        // name live outside this file (gpu.cpp, presenter.cpp, apu/audio.cpp,
-        // texture_cache.cpp) and none of them hands its RUSAGE_THREAD time over
-        // yet. A zero here is a missing counter, not a missing column.
-        const double cpuRingMs = 0.0, cpuPresentMs = 0.0, cpuAudioMs = 0.0, cpuDecodeMs = 0.0;
+        // The ring worker now reports its own RUSAGE_THREAD time. The other
+        // thread CPU columns remain placeholders until those threads expose samples.
+        const double cpuPresentMs = 0.0, cpuAudioMs = 0.0, cpuDecodeMs = 0.0;
 
         char line[1024];
         const int length = std::snprintf(line, sizeof line,
@@ -386,7 +419,11 @@ namespace
             "%llu,%llu,%u,%u,"                          // au_missing,au_dropped,depth_min,depth_mean
             "%d,"                                       // thermal
             "%llu,%llu,"                                // rss_mb,avail_mb
-            "%u,%u\n",                                  // in_match,armed
+            "%u,%u,"                                      // in_match,armed
+            "%llu,%llu,%.1f,%llu,"                        // fence calls,sleeps,slept ms,yields
+            "%llu,%llu,%.1f,"                              // poll calls,pending,sleep ms
+            "%llu,%.1f,%llu,"                              // kick wait calls,ms,timeouts
+            "%.1f,%.1f,%llu,%llu,%llu\\n",               // ring busy/idle ms,batches,dwords,idle polls
             (unsigned long long)bootMs, (unsigned long long)wallMs,
             (unsigned long long)runSeconds, frames,
             (unsigned long long)p50, (unsigned long long)p95,
@@ -406,7 +443,14 @@ namespace
             audio.depthMin, audio.depthMean,
             thermal,
             (unsigned long long)rssMb, (unsigned long long)availMb,
-            matchFrames, armed);
+            matchFrames, armed,
+            (unsigned long long)fenceCalls, (unsigned long long)fenceSleeps, fenceSleptMs,
+            (unsigned long long)fenceYields,
+            (unsigned long long)fencePollCalls, (unsigned long long)fencePollPending, fencePollSleepMs,
+            (unsigned long long)kickWaitCalls, kickWaitMs, (unsigned long long)kickWaitTimeouts,
+            ringBusyMs, ringIdleMs,
+            (unsigned long long)ringBatches, (unsigned long long)ringDwords,
+            (unsigned long long)ringIdlePolls);
         if (length > 0) WriteAll(line, size_t(std::min<int>(length, int(sizeof line) - 1)));
     }
 

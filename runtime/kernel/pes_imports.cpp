@@ -307,24 +307,8 @@ PPC_FUNC(__imp__NtYieldExecution)
                  ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, line);
         }
     }
-    // The guest wrapper sub_8339E2D0 saves its caller LR at old r1-8 and
-    // then allocates a 96-byte frame. Read that one return address only when
-    // the worker-only experiment is enabled; every other yield keeps its old path.
-    uint32_t caller = 0;
-    static const bool inspectWorkerYield = env::Number("PES17_YIELD_WORKER_US", 0) != 0;
-    if (inspectWorkerYield)
-    {
-        constexpr uint32_t kGuestAddressEnd = guest::kApertureBase + 0x20000000u;
-        const uint32_t sp = ctx.r1.u32;
-        if (sp >= guest::kFarBase && sp < kGuestAddressEnd && (sp & 3u) == 0)
-        {
-            const uint32_t previous = uint32_t(*GuestPtr<be32>(sp));
-            if (previous > sp && previous - sp <= 512u &&
-                previous >= guest::kFarBase + 8u && previous < kGuestAddressEnd)
-                caller = uint32_t(*GuestPtr<be32>(previous - 8u));
-        }
-    }
-    kernel::YieldBackoff(caller); ctx.r3.u64 = X_STATUS_SUCCESS;
+    kernel::YieldBackoff();
+    ctx.r3.u64 = X_STATUS_SUCCESS;
 }
 
 // ---- DPCs: queued by interrupt handlers, run here straight away ----------------

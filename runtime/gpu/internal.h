@@ -16,6 +16,7 @@
 struct FenceWaits
 {
     std::atomic<uint64_t> calls{ 0 }, nanoseconds{ 0 }, sleeps{ 0 }, sleptNs{ 0 }, yields{ 0 };
+    std::atomic<uint64_t> pollCalls{ 0 }, pollPending{ 0 }, pollSleepNanoseconds{ 0 };
 };
 
 namespace gpu::detail
@@ -64,6 +65,20 @@ namespace gpu::detail
         uint64_t elapsedMs;
     };
     BatchStatus CurrentBatchStatus();
+
+    struct RingCounters
+    {
+        uint64_t cpuMicroseconds = 0;
+        uint64_t busyNanoseconds = 0;
+        uint64_t idleNanoseconds = 0;
+        uint64_t batches = 0;
+        uint64_t dwords = 0;
+        uint64_t idlePolls = 0;
+        uint64_t kickWaitNanoseconds = 0;
+        uint64_t kickWaitCalls = 0;
+        uint64_t kickWaitTimeouts = 0;
+    };
+    RingCounters ReadRingCounters();
 
     struct OpcodeStatus
     {

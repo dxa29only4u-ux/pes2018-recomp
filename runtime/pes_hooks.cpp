@@ -11,6 +11,7 @@
 #include <cstring>
 #include <string>
 #include "gpu/gpu.h"
+#include "gpu/internal.h"
 #include <atomic>
 #include <chrono>
 #include <thread>
@@ -26,11 +27,16 @@
 GUEST_HOOK(82417C38)
 {
     GUEST_ORIG(82417C38)(ctx, base);
+    auto& waits = gpu::detail::g_fenceWaits;
+    waits.pollCalls.fetch_add(1, std::memory_order_relaxed);
     if (ctx.r3.u32 == 1)
     {
-        // A yield costs a syscall; a very short sleep lets the core idle. Short
-        // enough that the frame is not delayed by it (the fence moves in ms).
+        waits.pollPending.fetch_add(1, std::memory_order_relaxed);
+        const auto began = std::chrono::steady_clock::now();
         std::this_thread::sleep_for(std::chrono::microseconds(100));
+        waits.pollSleepNanoseconds.fetch_add(uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - began).count()), std::memory_order_relaxed);
     }
 }
 
