@@ -1276,7 +1276,7 @@ namespace
         crash::RegisterThread("vulkan presenter");
         platform::SetThreadAffinity(platform::ThreadAffinityRole::RenderCore);
 #ifdef PES17_ANDROID
-        android::perf::AddHintThread(true);
+        android::perf::AddHintThread(android::perf::HintThreadRole::Auxiliary);
 #endif
         if (!Bring())
         {

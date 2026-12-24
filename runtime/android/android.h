@@ -205,15 +205,13 @@ namespace android::perf
     // A thread that must not be late: the guest's main thread, the ring
     // consumer, the audio mixer.
     void RaiseThreadPriority();
-    // The system's performance hint (ADPF, Android 12+; a no-op where it is missing): the
-    // threads that carry the frame are put in one session with the frame period as their
-    // target, and each finished frame reports how long it took. A phone that is missing frames
-    // is given more CPU and GPU clock for them, one that is not is let off it. PES17_HINT=0
-    // turns it off.
-    // The calling thread joins the session. `render` marks the renderer's own threads (ring
-    // consumer, presenter, recorder), which PES17_HINT_THREADS=0 leaves out for an A/B.
-    void AddHintThread(bool render = false);
+    // ADPF: one session covers the two threads on the frame's critical path
+    // (guest/game and GPU ring consumer). Presenter/recorder are auxiliary.
+    enum class HintThreadRole : uint8_t { Primary, CriticalRender, Auxiliary };
+    void AddHintThread(HintThreadRole role = HintThreadRole::Primary);
     void ReportFrameWork(int64_t actualNanoseconds);
+    // GameManager's UNSUPPORTED/STANDARD/PERFORMANCE/BATTERY mode from Android.
+    void SetGameMode(int32_t mode);
     // How much RAM the device has, in MB, and how much is free right now.
     uint32_t TotalMemoryMB();
     uint32_t AvailableMemoryMB();

@@ -3,6 +3,7 @@ package com.pes2017.recomp
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.ActivityManager
+import android.app.GameManager
 import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
@@ -403,6 +404,7 @@ class GameActivity : AppCompatActivity(), NativeListener {
             applicationInfo.nativeLibraryDir,
             this,
         )
+        syncAndroidGameMode()
 
         applyOptions()
         applyDriver()
@@ -1081,10 +1083,26 @@ class GameActivity : AppCompatActivity(), NativeListener {
 
     // ---- lifecycle ---------------------------------------------------------------------
 
+    private fun syncAndroidGameMode() {
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            try {
+                getSystemService(GameManager::class.java)?.gameMode
+                    ?: GameManager.GAME_MODE_UNSUPPORTED
+            } catch (_: Exception) {
+                GameManager.GAME_MODE_UNSUPPORTED
+            }
+        } else {
+            GameManager.GAME_MODE_UNSUPPORTED
+        }
+        NativeBridge.nativeSetGameMode(mode)
+    }
+
     override fun onResume() {
         super.onResume()
         goFullscreen()
         warnIfPowerSaving()
+        // Android can change Game Mode while this process is paused.
+        syncAndroidGameMode()
         if (!started) return
         NativeBridge.nativeSetPaused(false)
         setGameState(playing = true)

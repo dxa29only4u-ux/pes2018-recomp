@@ -76,7 +76,7 @@ namespace
         crash::RegisterThread("recorder");
         platform::SetThreadAffinity(platform::ThreadAffinityRole::PerformanceCore);
 #ifdef PES17_ANDROID
-        android::perf::AddHintThread(true);
+        android::perf::AddHintThread(android::perf::HintThreadRole::Auxiliary);
 #endif
         uint8_t* const ring = q.ring;
         uint64_t at = q.made.load(std::memory_order_relaxed);

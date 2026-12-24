@@ -479,6 +479,11 @@ PES17_NATIVE(void, nativeSurfaceDestroyed)(JNIEnv*, jobject)
     android::detail::DestroyWindow();
 }
 
+PES17_NATIVE(void, nativeSetGameMode)(JNIEnv*, jobject, jint mode)
+{
+    android::perf::SetGameMode(int32_t(mode));
+}
+
 PES17_NATIVE(void, nativeSetPaused)(JNIEnv*, jobject, jboolean paused)
 {
     android::detail::SetPaused(paused == JNI_TRUE);

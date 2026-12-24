@@ -123,7 +123,7 @@ namespace
         crash::RegisterThread("gpu ring consumer");
         platform::SetThreadAffinity(platform::ThreadAffinityRole::RenderCore);
 #ifdef PES17_ANDROID
-        android::perf::AddHintThread(true);
+        android::perf::AddHintThread(android::perf::HintThreadRole::CriticalRender);
 #endif
         t_guestPcr = g.gpuPcr;
         LOGI("gpu: ring consumer started");

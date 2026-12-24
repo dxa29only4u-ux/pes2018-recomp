@@ -22,6 +22,7 @@
 
 #include <dlfcn.h>
 #include <malloc.h>
+#include <atomic>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/resource.h>
@@ -149,6 +150,23 @@ namespace
 
     // ---- the performance hint session (APerformanceHint, API 33 in the NDK; looked up
     // by name so a phone with Android 8 to 12 loads this library all the same) ----------
+    constexpr int32_t kGameModeUnsupported = 0;
+    constexpr int32_t kGameModeStandard = 1;
+    constexpr int32_t kGameModePerformance = 2;
+    constexpr int32_t kGameModeBattery = 3;
+    std::atomic<int32_t> g_gameMode{ kGameModeUnsupported };
+
+    const char* GameModeName(int32_t mode)
+    {
+        switch (mode)
+        {
+        case kGameModeStandard: return "STANDARD";
+        case kGameModePerformance: return "PERFORMANCE";
+        case kGameModeBattery: return "BATTERY";
+        default: return "UNSUPPORTED";
+        }
+    }
+
     struct Hint
     {
         using GetManager = void* (*)();
@@ -171,7 +189,8 @@ namespace
         std::mutex lock;
         std::once_flag once;
         bool usable = false;
-        bool renderThreads = true;
+        bool criticalRenderThreads = true;
+        bool auxiliaryThreads = false;
         GetManager getManager = nullptr;
         Create create = nullptr;
         Report report = nullptr;
@@ -200,9 +219,18 @@ namespace
         g_hint.report = reinterpret_cast<Hint::Report>(dlsym(library, "APerformanceHint_reportActualWorkDuration"));
         g_hint.close = reinterpret_cast<Hint::Close>(dlsym(library, "APerformanceHint_closeSession"));
         g_hint.setThreads = reinterpret_cast<Hint::SetThreads>(dlsym(library, "APerformanceHint_setThreads"));
-        // PES17_HINT_THREADS=0 keeps the session to the guest's main thread and the frame
-        // thread, as before the ring consumer, presenter and recorder were added to it.
-        if (const char* off = std::getenv("PES17_HINT_THREADS"); off && off[0] == '0') g_hint.renderThreads = false;
+        // Default to the two critical threads. "0"/"single" preserves the
+        // main-thread-only A/B; "all" also includes presenter and recorder.
+        if (const char* policy = std::getenv("PES17_HINT_THREADS"))
+        {
+            if (std::strcmp(policy, "0") == 0 || std::strcmp(policy, "single") == 0)
+                g_hint.criticalRenderThreads = false;
+            if (std::strcmp(policy, "all") == 0 || std::strcmp(policy, "1") == 0)
+                g_hint.auxiliaryThreads = true;
+        }
+        LOGI("perf: ADPF thread policy %s%s",
+             g_hint.criticalRenderThreads ? "dual (game + GPU ring)" : "single (game only)",
+             g_hint.auxiliaryThreads ? " + auxiliary threads" : "");
         if (!g_hint.getManager || !g_hint.create || !g_hint.report) return;
         g_hint.manager = g_hint.getManager();
         if (!g_hint.manager) return;
@@ -254,18 +282,16 @@ namespace
 
     void RebuildHintSession()
     {
-        if (g_hint.pipelineLimit && g_hint.threads.size() > g_hint.pipelineLimit)
-        {
-            g_hint.threads.pop_back();   // a pipeline session has a thread limit
-            return;
-        }
         if (g_hint.session && g_hint.setThreads &&
             g_hint.setThreads(g_hint.session, g_hint.threads.data(), g_hint.threads.size()) == 0)
         {
             LOGI("perf: performance hint session now has %zu threads", g_hint.threads.size());
             return;
         }
-        void* made = g_hint.pipelineLimit ? CreatePipelineSession() : nullptr;
+        // If the graphics-pipeline API's TID limit is below two, use a plain
+        // ADPF session with both critical threads rather than dropping the ring.
+        void* made = (g_hint.pipelineLimit && g_hint.threads.size() <= g_hint.pipelineLimit)
+                         ? CreatePipelineSession() : nullptr;
         const bool pipeline = made != nullptr;
         if (!made)
             made = g_hint.create(g_hint.manager, g_hint.threads.data(), g_hint.threads.size(),
@@ -284,10 +310,12 @@ namespace
     }
 }
 
-void android::perf::AddHintThread(bool render)
+void android::perf::AddHintThread(HintThreadRole role)
 {
     std::call_once(g_hint.once, LoadHint);
-    if (!g_hint.usable || (render && !g_hint.renderThreads)) return;
+    if (!g_hint.usable) return;
+    if (role == HintThreadRole::CriticalRender && !g_hint.criticalRenderThreads) return;
+    if (role == HintThreadRole::Auxiliary && !g_hint.auxiliaryThreads) return;
     const int32_t tid = int32_t(syscall(SYS_gettid));
     std::lock_guard lock(g_hint.lock);
     if (std::find(g_hint.threads.begin(), g_hint.threads.end(), tid) != g_hint.threads.end()) return;
@@ -301,7 +329,7 @@ void android::perf::ReportFrameWork(int64_t actualNanoseconds)
     if (!g_hint.usable) return;
     // The thread that finishes frames is the other one that must not be late.
     static thread_local bool joined = false;
-    if (!joined) { joined = true; AddHintThread(); }
+    if (!joined) { joined = true; AddHintThread(HintThreadRole::CriticalRender); }
     // A loading stall is not a frame: past four targets it is reported as four, so one
     // long wait does not pull the system's estimate of the work far off.
     actualNanoseconds = std::min(actualNanoseconds, g_hint.targetNanoseconds * 4);
@@ -331,7 +359,16 @@ void android::perf::RaiseThreadPriority()
     const int tid = int(syscall(SYS_gettid));
     if (setpriority(PRIO_PROCESS, id_t(tid), -8) != 0)
         setpriority(PRIO_PROCESS, id_t(tid), -4);
-    AddHintThread();
+    AddHintThread(HintThreadRole::Primary);
+}
+
+void android::perf::SetGameMode(int32_t mode)
+{
+    if (mode < kGameModeUnsupported || mode > kGameModeBattery)
+        mode = kGameModeUnsupported;
+    const int32_t previous = g_gameMode.exchange(mode, std::memory_order_relaxed);
+    if (previous != mode)
+        LOGI("perf: Android Game Mode %s (%d)", GameModeName(mode), mode);
 }
 
 uint32_t android::perf::TotalMemoryMB() { return uint32_t(MemInfoKB("MemTotal") / 1024); }

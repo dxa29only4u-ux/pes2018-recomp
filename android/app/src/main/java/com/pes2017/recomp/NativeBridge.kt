@@ -69,6 +69,9 @@ object NativeBridge {
         listener: NativeListener?,
     ): Boolean
 
+    /** Android GameManager's UNSUPPORTED/STANDARD/PERFORMANCE/BATTERY mode. */
+    external fun nativeSetGameMode(mode: Int)
+
     /** One of the runtime's PES17_* switches (docs/switches.md). */
     external fun nativeSetOption(key: String, value: String)
 
