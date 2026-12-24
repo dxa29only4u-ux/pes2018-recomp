@@ -25,6 +25,7 @@ std::string vk::PresenterReport() { return "presenter: none (headless build)\n";
 #else
 
 #include <atomic>
+#include <array>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -148,10 +149,63 @@ namespace
             uint32_t width = 0, height = 0;
             uint64_t serial = 0;
         };
-        std::mutex lock;
+        // Exactly one producer (vk::record's worker, or the GPU ring thread
+        // when recording is inline) and one consumer (the presenter worker).
+        // A bounded SPSC ring avoids allocator and mutex work on every frame.
+        struct FrameQueue
+        {
+            static constexpr uint64_t kCapacity = 64;
+            static constexpr uint64_t kMask = kCapacity - 1;
+            static_assert((kCapacity & kMask) == 0);
+            std::array<Queued, kCapacity> entries{};
+            alignas(64) std::atomic<uint64_t> head{ 0 }; // consumer
+            alignas(64) std::atomic<uint64_t> tail{ 0 }; // producer
+
+            bool Push(const Queued& item)
+            {
+                const uint64_t write = tail.load(std::memory_order_relaxed);
+                const uint64_t read = head.load(std::memory_order_acquire);
+                if (write - read >= kCapacity) return false;
+                entries[write & kMask] = item;
+                tail.store(write + 1, std::memory_order_release);
+                return true;
+            }
+
+            bool Peek(Queued& item) const
+            {
+                const uint64_t read = head.load(std::memory_order_relaxed);
+                if (read == tail.load(std::memory_order_acquire)) return false;
+                item = entries[read & kMask];
+                return true;
+            }
+
+            bool Pop(Queued& item)
+            {
+                const uint64_t read = head.load(std::memory_order_relaxed);
+                if (read == tail.load(std::memory_order_acquire)) return false;
+                item = entries[read & kMask];
+                head.store(read + 1, std::memory_order_release);
+                return true;
+            }
+
+            bool Empty() const
+            {
+                return head.load(std::memory_order_acquire) ==
+                       tail.load(std::memory_order_acquire);
+            }
+
+            uint64_t Size() const
+            {
+                return tail.load(std::memory_order_acquire) -
+                       head.load(std::memory_order_acquire);
+            }
+        };
+        std::mutex lock;                    // condition-variable wait mutex only
         std::condition_variable wake, takenWake;
-        std::deque<Queued> frameQueue;
-        uint64_t taken = 0;                  // the last frame copied out or let go
+        FrameQueue frameQueue;
+        std::atomic<uint64_t> taken{ 0 };
+        std::atomic<uint64_t> skipThrough{ 0 };
+        std::atomic<uint64_t> consumerInFlight{ 0 };
         std::atomic<uint64_t> lastQueued{ 0 };
 
         // When each present reaches the screen (VK_KHR_present_wait), from a
@@ -179,6 +233,40 @@ namespace
     };
 
     Presenter g;
+
+    void AtomicMax(std::atomic<uint64_t>& value, uint64_t desired)
+    {
+        uint64_t previous = value.load(std::memory_order_relaxed);
+        while (previous < desired &&
+               !value.compare_exchange_weak(previous, desired,
+                                            std::memory_order_release,
+                                            std::memory_order_relaxed))
+        {}
+    }
+
+    void AdvanceTaken(uint64_t serial)
+    {
+        AtomicMax(g.taken, serial);
+        g.takenWake.notify_all();
+    }
+
+    // A paused activity or a timed-out window can declare queued frames stale.
+    // This is a serial watermark, not a second queue consumer: the presenter
+    // checks it before it touches an image.
+    void SkipFramesThrough(uint64_t serial)
+    {
+        AtomicMax(g.skipThrough, serial);
+        g.wake.notify_one();
+        const uint64_t active = g.consumerInFlight.load(std::memory_order_seq_cst);
+        if (!active || active > serial) AdvanceTaken(serial);
+    }
+
+    void AdvanceSkipped()
+    {
+        if (g.consumerInFlight.load(std::memory_order_seq_cst) != 0) return;
+        const uint64_t skipped = g.skipThrough.load(std::memory_order_seq_cst);
+        if (skipped) AdvanceTaken(skipped);
+    }
 
     bool Check(VkResult r, const char* what)
     {
@@ -708,11 +796,13 @@ namespace
     // not wait on a window that cannot take them.
     void LetGo()
     {
-        std::lock_guard lock(g.lock);
-        if (g.frameQueue.empty()) return;
-        g.taken = std::max(g.taken, g.frameQueue.back().serial);
-        g.frameQueue.clear();
-        g.takenWake.notify_all();
+        Presenter::Queued queued{};
+        while (g.frameQueue.Pop(queued))
+        {
+            AdvanceTaken(queued.serial);
+            g.droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        }
+        AdvanceSkipped();
     }
 
     // Shows the oldest queued frame, or with `idle` the window's own colour
@@ -957,12 +1047,7 @@ namespace
         }
         // The copy is in the queue ahead of anything the renderer submits from
         // now on, so the renderer may draw over the image.
-        if (taken)
-        {
-            std::lock_guard lock(g.lock);
-            g.taken = std::max(g.taken, taken);
-            g.takenWake.notify_all();
-        }
+        if (taken) AdvanceTaken(taken);
         if (presentId) stutters::Shown(presentId);
 
         VkPresentInfoKHR present{ VK_STRUCTURE_TYPE_PRESENT_INFO_KHR };
@@ -1015,33 +1100,51 @@ namespace
         if (!Acquire(slot, imageIndex)) return;
         Frame& frame = *slot;
 
-        Presenter::Queued shown;
+        Presenter::Queued shown{};
+        bool hasShown = false;
         if (!idle)
         {
-            std::lock_guard lock(g.lock);
             // At a 30 FPS cap on a 60 Hz display, keep completed frames in
-            // order so FIFO can present each one on the intended two-blank
-            // cadence. At higher uncoupled rates, newest-wins avoids building
-            // input latency when the renderer outruns the display.
-            while (!frame_rate::Console() && frame_rate::Limit() != 30 &&
-                   g.frameQueue.size() > 1)
+            // order. At higher uncoupled rates newest-wins avoids input latency.
+            const bool newestWins = !frame_rate::Console() && frame_rate::Limit() != 30;
+            while (newestWins && g.frameQueue.Size() > 1)
             {
-                g.taken = std::max(g.taken, g.frameQueue.front().serial);
-                g.frameQueue.pop_front();
+                Presenter::Queued dropped{};
+                if (!g.frameQueue.Pop(dropped)) break;
+                AdvanceTaken(dropped.serial);
                 g.droppedFrames.fetch_add(1, std::memory_order_relaxed);
-                g.takenWake.notify_all();
             }
-            if (!g.frameQueue.empty())
+
+            while (g.frameQueue.Peek(shown))
             {
-                shown = g.frameQueue.front();
-                g.frameQueue.pop_front();
+                // The serial is published before reading skipThrough. A
+                // concurrent waiter can therefore either mark this queued
+                // image obsolete, or see it in-flight and wait for submission.
+                g.consumerInFlight.store(shown.serial, std::memory_order_seq_cst);
+                if (shown.serial <= g.skipThrough.load(std::memory_order_seq_cst))
+                {
+                    Presenter::Queued discarded{};
+                    g.frameQueue.Pop(discarded);
+                    g.droppedFrames.fetch_add(1, std::memory_order_relaxed);
+                    AdvanceTaken(shown.serial);
+                    g.consumerInFlight.store(0, std::memory_order_seq_cst);
+                    g.takenWake.notify_all();
+                    AdvanceSkipped();
+                    continue;
+                }
+                Presenter::Queued consumed{};
+                g.frameQueue.Pop(consumed);
+                shown = consumed;
+                hasShown = true;
+                break;
             }
         }
+        AdvanceSkipped();
 
         VkImage image = g.images[imageIndex];
         Begin(frame, image);
 
-        const bool picture = shown.image && shown.width && shown.height;
+        const bool picture = hasShown && shown.image && shown.width && shown.height;
         vk::framegen::Result generated;
         if (picture && vk::framegen::Wanted(frame_rate::Limit(), g.periodNs))
             generated = vk::framegen::Record(g.device, g.physical, frame.commands, shown.image,
@@ -1065,7 +1168,18 @@ namespace
             vkCmdClearColorImage(frame.commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &colour, 1, &range);
         }
         // A made frame carries no present id: the id is the real frame's, on its own present.
-        if (!SubmitAndPresent(frame, imageIndex, shown.serial, made ? 0 : shown.serial) || !made) return;
+        const bool submitted = SubmitAndPresent(frame, imageIndex, shown.serial, made ? 0 : shown.serial);
+        if (shown.serial)
+        {
+            // The copy is ordered on the shared Vulkan queue before the renderer
+            // can reuse this image. On a failed submit no queued command can
+            // still read it, so release the source serial here as well.
+            if (!submitted) AdvanceTaken(shown.serial);
+            g.consumerInFlight.store(0, std::memory_order_seq_cst);
+            g.takenWake.notify_all();
+            AdvanceSkipped();
+        }
+        if (!submitted || !made) return;
 
         // The real frame, from framegen's copy of it: the renderer has its image back already.
         // FIFO holds this present until the made one has had its blank.
@@ -1389,8 +1503,8 @@ namespace
             {
                 std::unique_lock lock(g.lock);
                 g.wake.wait_for(lock, std::chrono::milliseconds(16),
-                                [] { return !g.frameQueue.empty() || !g.running; });
-                queued = !g.frameQueue.empty();
+                                [] { return !g.frameQueue.Empty() || !g.running; });
+                queued = !g.frameQueue.Empty();
             }
             if (!g.running) break;
             if (queued) DrawOneFrame(false);
@@ -1418,9 +1532,24 @@ bool vk::Start()
 void vk::ShowImage(void* image, uint32_t width, uint32_t height, uint64_t serial)
 {
     if (!g.running.load(std::memory_order_relaxed)) return;
-    std::lock_guard lock(g.lock);
-    g.frameQueue.push_back({ static_cast<VkImage>(image), width, height, serial });
     g.lastQueued.store(serial, std::memory_order_relaxed);
+    if (serial <= g.skipThrough.load(std::memory_order_acquire))
+    {
+        SkipFramesThrough(serial);
+        return;
+    }
+    if (!g.frameQueue.Push({ static_cast<VkImage>(image), width, height, serial }))
+    {
+        // A 64-frame backlog is not useful latency. Drop through this serial;
+        // the presenter performs the discard without another queue reader.
+        g.droppedFrames.fetch_add(1, std::memory_order_relaxed);
+        SkipFramesThrough(serial);
+        static std::atomic<uint32_t> warnings{ 0 };
+        if (warnings.fetch_add(1, std::memory_order_relaxed) < 4)
+            LOGW("vulkan: presenter queue full; dropping frames through %llu",
+                 (unsigned long long)serial);
+        return;
+    }
     g.wake.notify_one();
 }
 
@@ -1428,30 +1557,46 @@ void vk::WaitUntilTaken(uint64_t serial)
 {
     if (!serial || !g.running.load(std::memory_order_relaxed)) return;
 #ifdef PES17_ANDROID
-    // The activity is not in front: there is no surface to copy the frame
-    // out to, and waiting a quarter of a second for one, every frame, is a
-    // game running at 4 fps in the background with the phone getting hot.
+    // The activity is not in front: mark old frames obsolete without becoming
+    // a second consumer of the RenderQueue.
     if (android::Paused())
     {
-        std::lock_guard lock(g.lock);
-        while (!g.frameQueue.empty() && g.frameQueue.front().serial <= serial)
-            g.frameQueue.pop_front();
-        g.taken = std::max(g.taken, serial);
+        SkipFramesThrough(serial);
+        if (g.consumerInFlight.load(std::memory_order_seq_cst) &&
+            g.consumerInFlight.load(std::memory_order_seq_cst) <= serial &&
+            g.taken.load(std::memory_order_acquire) < serial)
+        {
+            std::unique_lock lock(g.lock);
+            g.takenWake.wait(lock, [&] {
+                return g.taken.load(std::memory_order_acquire) >= serial ||
+                       !g.running.load(std::memory_order_relaxed);
+            });
+        }
         return;
     }
 #endif
-    std::unique_lock lock(g.lock);
-    if (g.takenWake.wait_for(lock, std::chrono::milliseconds(250),
-                             [&] { return g.taken >= serial || !g.running; }))
-        return;
+    {
+        std::unique_lock lock(g.lock);
+        if (g.takenWake.wait_for(lock, std::chrono::milliseconds(250), [&] {
+                return g.taken.load(std::memory_order_acquire) >= serial ||
+                       !g.running.load(std::memory_order_relaxed);
+            }))
+            return;
+    }
+
     // A quarter of a second without the window taking a frame: it is hidden
-    // or its display has stopped. The game does not wait on a window.
-    while (!g.frameQueue.empty() && g.frameQueue.front().serial <= serial) g.frameQueue.pop_front();
-    g.taken = std::max(g.taken, serial);
+    // or its display has stopped. Skip queued frames through this serial. If
+    // the presenter already claimed one, wait until its queue copy is submitted.
+    SkipFramesThrough(serial);
     static std::atomic<uint32_t> told{ 0 };
-    if (told.fetch_add(1) < 4)
+    if (told.fetch_add(1, std::memory_order_relaxed) < 4)
         LOGW("vulkan: the window took no frame in 250 ms; frames up to %llu let go unshown",
              (unsigned long long)serial);
+    std::unique_lock lock(g.lock);
+    g.takenWake.wait(lock, [&] {
+        return g.taken.load(std::memory_order_acquire) >= serial ||
+               !g.running.load(std::memory_order_relaxed);
+    });
 }
 
 uint64_t vk::GuestBlankPeriod()
