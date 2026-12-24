@@ -19,9 +19,15 @@ struct FenceWaits
     std::atomic<uint64_t> pollCalls{ 0 }, pollPending{ 0 }, pollSleepNanoseconds{ 0 };
 };
 
+struct CommandWaits
+{
+    std::atomic<uint64_t> packets{ 0 }, stalled{ 0 }, nanoseconds{ 0 }, timeouts{ 0 };
+};
+
 namespace gpu::detail
 {
     inline FenceWaits g_fenceWaits;
+    inline CommandWaits g_commandWaits;
     // Registers are plain memory in this address space; the CPU writes some
     // straight through the aperture rather than through the command stream.
     constexpr uint32_t kRegisterAperture = 0x7FC80000u;

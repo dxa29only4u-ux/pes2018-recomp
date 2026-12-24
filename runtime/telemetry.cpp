@@ -106,6 +106,8 @@ namespace
         uint64_t ringCpuMicroseconds = 0, ringBusyNanoseconds = 0, ringIdleNanoseconds = 0;
         uint64_t ringBatches = 0, ringDwords = 0, ringIdlePolls = 0;
         uint64_t kickWaitNanoseconds = 0, kickWaitCalls = 0, kickWaitTimeouts = 0;
+        uint64_t commandWaitPackets = 0, commandWaitStalled = 0;
+        uint64_t commandWaitNanoseconds = 0, commandWaitTimeouts = 0;
         uint64_t processCpuMicroseconds = 0;
         uint64_t renderCpuMicroseconds = 0;
         uint64_t pipelines = 0, shaders = 0;
@@ -289,7 +291,8 @@ namespace
             "fence_calls,fence_sleeps,fence_slept_ms,fence_yields,"
             "fence_poll_calls,fence_poll_pending,fence_poll_sleep_ms,"
             "kick_wait_calls,kick_wait_ms,kick_wait_timeouts,"
-            "ring_busy_ms,ring_idle_ms,ring_batches,ring_dwords,ring_idle_polls\n";
+            "ring_busy_ms,ring_idle_ms,ring_batches,ring_dwords,ring_idle_polls,"
+            "waitreg_packets,waitreg_stalled,waitreg_wait_ms,waitreg_timeouts\n";
         WriteAll(kColumns, std::strlen(kColumns));
     }
 
@@ -351,6 +354,15 @@ namespace
         const uint64_t ringBatches = Since(g_previous.ringBatches, ring.batches);
         const uint64_t ringDwords = Since(g_previous.ringDwords, ring.dwords);
         const uint64_t ringIdlePolls = Since(g_previous.ringIdlePolls, ring.idlePolls);
+        const auto& commandWait = gpu::detail::g_commandWaits;
+        const uint64_t commandWaitPackets = Since(g_previous.commandWaitPackets,
+            commandWait.packets.load(std::memory_order_relaxed));
+        const uint64_t commandWaitStalled = Since(g_previous.commandWaitStalled,
+            commandWait.stalled.load(std::memory_order_relaxed));
+        const double commandWaitMs = double(Since(g_previous.commandWaitNanoseconds,
+            commandWait.nanoseconds.load(std::memory_order_relaxed))) / 1e6;
+        const uint64_t commandWaitTimeouts = Since(g_previous.commandWaitTimeouts,
+            commandWait.timeouts.load(std::memory_order_relaxed));
 
         // RUSAGE_SELF is every thread, so it is the sum the per-thread numbers
         // have to add up to; RUSAGE_THREAD is the render thread's own, which only
@@ -423,7 +435,8 @@ namespace
             "%llu,%llu,%.1f,%llu,"                        // fence calls,sleeps,slept ms,yields
             "%llu,%llu,%.1f,"                              // poll calls,pending,sleep ms
             "%llu,%.1f,%llu,"                              // kick wait calls,ms,timeouts
-            "%.1f,%.1f,%llu,%llu,%llu\n",               // ring busy/idle ms,batches,dwords,idle polls
+            "%.1f,%.1f,%llu,%llu,%llu,"                  // ring busy/idle ms,batches,dwords,idle polls
+            "%llu,%llu,%.1f,%llu\n",                    // WAIT_REG_MEM packets,stalled,ms,timeouts
             (unsigned long long)bootMs, (unsigned long long)wallMs,
             (unsigned long long)runSeconds, frames,
             (unsigned long long)p50, (unsigned long long)p95,
@@ -450,7 +463,9 @@ namespace
             (unsigned long long)kickWaitCalls, kickWaitMs, (unsigned long long)kickWaitTimeouts,
             ringBusyMs, ringIdleMs,
             (unsigned long long)ringBatches, (unsigned long long)ringDwords,
-            (unsigned long long)ringIdlePolls);
+            (unsigned long long)ringIdlePolls,
+            (unsigned long long)commandWaitPackets, (unsigned long long)commandWaitStalled,
+            commandWaitMs, (unsigned long long)commandWaitTimeouts);
         if (length > 0) WriteAll(line, size_t(std::min<int>(length, int(sizeof line) - 1)));
     }
 

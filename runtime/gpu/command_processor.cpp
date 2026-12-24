@@ -514,6 +514,7 @@ namespace
     // ever.
     void WaitRegMem(uint32_t info, uint32_t address, uint32_t reference, uint32_t mask)
     {
+        g_commandWaits.packets.fetch_add(1, std::memory_order_relaxed);
         constexpr uint32_t kCoherStatusHost = 0x0A31;
         const bool memory = (info & 0x10) != 0;
         const volatile uint32_t* word = nullptr;
@@ -593,6 +594,7 @@ namespace
         g.regMemWaits++;
         if (checkMatches()) return;
         g.regMemStalls++;
+        g_commandWaits.stalled.fetch_add(1, std::memory_order_relaxed);
 
         const auto began = std::chrono::steady_clock::now();
         const auto waited = [&] { return std::chrono::steady_clock::now() - began; };
@@ -611,10 +613,15 @@ namespace
             if (checkMatches()) { matched = true; break; }
             if (waited() > kTimeout) break;
         }
-        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(waited()).count();
+        const auto elapsed = waited();
+        const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
         g.regMemWaitMicros += uint64_t(micros);
+        g_commandWaits.nanoseconds.fetch_add(uint64_t(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()),
+            std::memory_order_relaxed);
         if (matched) return;
         g.regMemTimeouts++;
+        g_commandWaits.timeouts.fetch_add(1, std::memory_order_relaxed);
 
         // On timeout, if waiting on equality with a guest function pointer, repair it
         // with the reference value so that subsequent interrupts or guest calls do not crash.
