@@ -299,12 +299,21 @@ PPC_FUNC(__imp__NtYieldExecution)
                 auto* ptr = GuestPtr<be32>(frame);
                 if (!ptr) break;
                 const uint32_t next = uint32_t(*ptr);
-                if (!next) break;
-                at += std::snprintf(line + at, sizeof line - at, " <- %08X", uint32_t(*GuestPtr<be32>(next - 8)));
+                if (!next || next < 8) break;
+                auto* caller = GuestPtr<be32>(next - 8);
+                if (!caller) break;
+                at += std::snprintf(line + at, sizeof line - at, " <- %08X", uint32_t(*caller));
                 frame = next;
             }
-            LOGW("spin: %s (r3 %08X r4 %08X r5 %08X) yields from %s", crash::CurrentThreadName(),
-                 ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, line);
+            char message[480];
+            std::snprintf(message, sizeof message, "spin: %s (r3 %08X r4 %08X r5 %08X) yields from %s",
+                          crash::CurrentThreadName(), ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, line);
+#ifdef PES17_ANDROID
+            // Do not collapse different guest return addresses into one repeat-shaped LOGW line.
+            android::LogLine('w', message);
+#else
+            LOGW("%s", message);
+#endif
         }
     }
     kernel::YieldBackoff(); ctx.r3.u64 = X_STATUS_SUCCESS;
