@@ -23,7 +23,6 @@
 #include "log.h"
 #ifdef PES17_ANDROID
 #include "android/android.h"
-namespace kernel { void DumpYieldStacks(int generation); }
 #endif
 
 namespace
@@ -44,7 +43,6 @@ namespace
 
     std::atomic<int> g_used{ 0 };
     std::atomic<bool> g_started{ false };
-    int g_yieldStackGeneration = 0;
     thread_local int t_slot = -1;
 
     // Profiling output must bypass log.h's 512-kind repeat table. A map line
@@ -215,10 +213,6 @@ namespace
                 {
                     unlink(trigger.c_str());
                     ProfileLog("profile: dump trigger detected at %s", trigger.c_str());
-                    // Capture guest PPC caller chains from NtYieldExecution at the same
-                    // instant as the native profile. This names the title's busy-wait loop.
-                    kernel::DumpYieldStacks(++g_yieldStackGeneration);
-                    ProfileLog("profile: guest yield-stack capture armed (up to 3 callsites per thread)");
                     Dump();
                 }
 #endif

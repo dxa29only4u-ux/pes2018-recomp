@@ -144,3 +144,26 @@ jobs:
           path: build-android/libpes17.so
           if-no-files-found: error
           retention-days: 7
+
+      - name: Upload generated guest sources for wait-loop analysis
+        uses: actions/upload-artifact@v4
+        with:
+          name: PES2018-Recomp-Guest-Source
+          path: |
+            ppc/ppc_recomp.1.cpp
+            ppc/ppc_recomp.41.cpp
+            ppc/ppc_recomp.306.cpp
+            ppc/ppc_recomp.332.cpp
+            ppc/ppc_recomp.333.cpp
+            ppc/ppc_recomp.356.cpp
+            ppc/ppc_recomp.361.cpp
+            ppc/ppc_recomp.386.cpp
+            ppc/ppc_recomp.387.cpp
+            ppc/ppc_recomp.391.cpp
+            ppc/ppc_recomp.396.cpp
+            ppc/ppc_recomp.397.cpp
+            ppc/ppc_recomp.400.cpp
+            ppc/ppc_recomp.405.cpp
+            ppc/ppc_recomp.469.cpp
+          if-no-files-found: error
+          retention-days: 3
