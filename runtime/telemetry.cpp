@@ -423,7 +423,7 @@ namespace
             "%llu,%llu,%.1f,%llu,"                        // fence calls,sleeps,slept ms,yields
             "%llu,%llu,%.1f,"                              // poll calls,pending,sleep ms
             "%llu,%.1f,%llu,"                              // kick wait calls,ms,timeouts
-            "%.1f,%.1f,%llu,%llu,%llu\\n",               // ring busy/idle ms,batches,dwords,idle polls
+            "%.1f,%.1f,%llu,%llu,%llu\n",               // ring busy/idle ms,batches,dwords,idle polls
             (unsigned long long)bootMs, (unsigned long long)wallMs,
             (unsigned long long)runSeconds, frames,
             (unsigned long long)p50, (unsigned long long)p95,
